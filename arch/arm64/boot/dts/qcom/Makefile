@@ -455,10 +455,12 @@ qcs8275-addons-iq-8275-evk-pro-sku-mezz-ovl-dtbs := \
     qcs8275-addons-iq-8275-evk-pro-sku-mezz.dtbo
 
 dtb-$(CONFIG_ARCH_QCOM) += qcs6490-thundercomm-rubikpi3-ovl.dtb
+# CamX camera overlay (qcm6490-camera-rubikpi3.dtbo) swapped for the
+# upstream CAMSS + SC230AI stereo overlay; the two stacks own the same HW.
 qcs6490-thundercomm-rubikpi3-ovl-dtbs := \
     qcs6490-thundercomm-rubikpi3.dtb \
     qcm6490-graphics.dtbo \
-    qcm6490-camera-rubikpi3.dtbo \
+    qcm6490-camera-rubikpi3-sc230ai-stereo.dtbo \
     qcm6490-video.dtbo
 
 dtb-$(CONFIG_ARCH_QCOM) += monaco-addons-monza-ovl.dtb
