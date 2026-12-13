@@ -2131,6 +2131,8 @@ CONFIG_VIDEO_ROCKCHIP_RGA                       policy<{'arm64': '-'}>
 CONFIG_VIDEO_ROCKCHIP_VDEC                      policy<{'arm64': '-'}>
 CONFIG_VIDEO_RZG2L_CRU                          policy<{'arm64': '-'}>
 CONFIG_VIDEO_RZG2L_CSI2                         policy<{'arm64': '-'}>
+CONFIG_VIDEO_SC230AI                            policy<{'arm64': 'm'}>
+CONFIG_VIDEO_SC230AI                            note<'RUBIK Pi 3: D-Robotics RDK stereo camera (2x SC230AI) on CAMSS'>
 CONFIG_VIDEO_STM32_DCMI                         policy<{'arm64': '-'}>
 CONFIG_VIDEO_STM32_DCMIPP                       policy<{'arm64': '-'}>
 CONFIG_VIDEO_STM32_DMA2D                        policy<{'arm64': '-'}>
