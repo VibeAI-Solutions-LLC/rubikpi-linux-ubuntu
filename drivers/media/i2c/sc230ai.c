@@ -10,6 +10,9 @@
  * V0.0X01.0X04 add enum_frame_interval function.
  * V0.0X01.0X05 add quick stream on/off.
  * V0.0X01.0X06 fix set vflip/hflip failed bug.
+ *
+ * Ported to Linux 6.8 / Qualcomm CAMSS (RUBIK Pi 3, QCS6490) from
+ * D-Robotics x5-kernel (ubuntu2404 @ d13285f8275).
  */
 
 #include <linux/clk.h>
@@ -40,9 +43,15 @@
 #define SC230AI_LANES	1
 
 #define SC230AI_BITS_PER_SAMPLE		10
-#define SC230AI_LINK_FREQ_371		371250000// 371.25Mbps
+/*
+ * The 1-lane table programs HTS = 0x960 (2400) and VTS = 0x465 (1125) at
+ * 30 fps: 2400 * 1125 * 30 = 81 Mpix/s -> 810 Mbps/lane -> 405 MHz DDR
+ * link clock. The vendor constant (371.25 MHz) belongs to the 2-lane
+ * table and makes CAMSS compute a wrong CSIPHY settle count.
+ */
+#define SC230AI_LINK_FREQ_405		405000000
 /* pixel rate = link frequency * 2 * lanes / BITS_PER_SAMPLE */
-#define PIXEL_RATE_WITH_371M_10BIT		(SC230AI_LINK_FREQ_371 * 2 * \
+#define SC230AI_PIXEL_RATE		(SC230AI_LINK_FREQ_405 * 2 * \
 					SC230AI_LANES / SC230AI_BITS_PER_SAMPLE)
 #define SC230AI_XVCLK_FREQ		24000000
 
@@ -76,7 +85,8 @@
 #define SC230AI_GAIN_MIN		0x00
 #define SC230AI_GAIN_MAX		(960)  //960
 #define SC230AI_GAIN_STEP		1
-#define SC230AI_GAIN_DEFAULT		0x01  //0x0400
+/* 237 maps to 0x3e09 = 0x40 / 0x3e07 = 0xa6, i.e. the init table value */
+#define SC230AI_GAIN_DEFAULT		237
 #define SC230AI_LGAIN			0
 #define SC230AI_SGAIN			1
 
@@ -120,6 +130,13 @@
 
 #define SC230AI_NAME			"sc230ai"
 
+/*
+ * Optional DT property: second 7-bit address to try when the chip ID does
+ * not answer at "reg". The RDK stereo module straps one sensor at 0x30 and
+ * the other at 0x32, so the same DT works whichever FPC goes to CAM1/CAM2.
+ */
+#define OF_ALT_I2C_ADDR			"d-robotics,alt-i2c-addr"
+
 static const char * const sc230ai_supply_names[] = {
 	"avdd",		/* Analog power */
 	"dovdd",	/* Digital I/O power */
@@ -143,15 +160,6 @@ enum PAD_ID {
 	PAD_MAX,
 };
 
-
-#define 	V4L2_MBUS_CSI2_CHANNEL_0   (1 << 4)
-
-#define 	V4L2_MBUS_CSI2_CHANNEL_1   (1 << 5)
-
-#define 	V4L2_MBUS_CSI2_CHANNEL_2   (1 << 6)
-
-#define 	V4L2_MBUS_CSI2_CHANNEL_3   (1 << 7)
-#define V4L2_MBUS_CSI2_CONTINUOUS_CLOCK   (1 << 8)
 
 struct regval {
 	u16 addr;
@@ -186,6 +194,8 @@ struct sc230ai {
 	struct v4l2_ctrl	*hblank;
 	struct v4l2_ctrl	*vblank;
 	struct v4l2_ctrl	*test_pattern;
+	struct v4l2_ctrl	*hflip;
+	struct v4l2_ctrl	*vflip;
 	struct mutex		mutex;
 	bool			streaming;
 	bool			power_on;
@@ -390,8 +400,8 @@ static const struct sc230ai_mode supported_modes[] = {
 			.numerator = 30,
 			.denominator = 30,
 		},
-		.exp_def = 0x32,	//default value
-		.hts_def = 0x898,
+		.exp_def = 0x151,	/* 0x3e00..0x3e02 of the init table */
+		.hts_def = 0x960,	/* 0x320c/0x320d of the init table */
 		.vts_def = 0x465,
 		.bus_fmt = MEDIA_BUS_FMT_SBGGR10_1X10,
 		.reg_list = sc230ai_1lane_30fps_1920x1080_regs,
@@ -399,7 +409,7 @@ static const struct sc230ai_mode supported_modes[] = {
 };
 
 static const s64 link_freq_menu_items[] = {
-	SC230AI_LINK_FREQ_371
+	SC230AI_LINK_FREQ_405
 };
 
 static const char * const sc230ai_test_pattern_menu[] = {
@@ -585,7 +595,7 @@ static int sc230ai_set_fmt(struct v4l2_subdev *sd,
 	fmt->format.height = mode->height;
 	fmt->format.field = V4L2_FIELD_NONE;
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
-		*v4l2_subdev_get_try_format(sd, sd_state, fmt->pad) = fmt->format;
+		*v4l2_subdev_state_get_format(sd_state, fmt->pad) = fmt->format;
 	} else {
 		sc230ai->cur_mode = mode;
 		h_blank = mode->hts_def - mode->width;
@@ -611,7 +621,7 @@ static int sc230ai_get_fmt(struct v4l2_subdev *sd,
 
 	mutex_lock(&sc230ai->mutex);
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
-		fmt->format = *v4l2_subdev_get_try_format(sd, sd_state, fmt->pad);
+		fmt->format = *v4l2_subdev_state_get_format(sd_state, fmt->pad);
 	} else {
 		fmt->format.width = mode->width;
 		fmt->format.height = mode->height;
@@ -672,7 +682,40 @@ static int sc230ai_enable_test_pattern(struct sc230ai *sc230ai, u32 pattern)
 	return ret;
 }
 
+/* Since 6.8 frame interval ops are pad ops and take a subdev state */
+/* Mirror/flip also shift the readout start (0x3211/0x3213) to keep BGGR */
+static int sc230ai_set_hflip(struct sc230ai *sc230ai, int enable)
+{
+	u32 val = 0;
+	int ret;
+
+	ret = sc230ai_read_reg(sc230ai->client, SC230AI_FLIP_MIRROR_REG,
+			       SC230AI_REG_VALUE_08BIT, &val);
+	ret |= sc230ai_write_reg(sc230ai->client, SC230AI_FLIP_MIRROR_REG,
+				 SC230AI_REG_VALUE_08BIT,
+				 SC230AI_FETCH_MIRROR(val, enable));
+	ret |= sc230ai_write_reg(sc230ai->client, 0x3211,
+				 SC230AI_REG_VALUE_08BIT, enable ? 1 : 0);
+	return ret;
+}
+
+static int sc230ai_set_vflip(struct sc230ai *sc230ai, int enable)
+{
+	u32 val = 0;
+	int ret;
+
+	ret = sc230ai_read_reg(sc230ai->client, SC230AI_FLIP_MIRROR_REG,
+			       SC230AI_REG_VALUE_08BIT, &val);
+	ret |= sc230ai_write_reg(sc230ai->client, SC230AI_FLIP_MIRROR_REG,
+				 SC230AI_REG_VALUE_08BIT,
+				 SC230AI_FETCH_FLIP(val, enable));
+	ret |= sc230ai_write_reg(sc230ai->client, 0x3213,
+				 SC230AI_REG_VALUE_08BIT, enable ? 7 : 8);
+	return ret;
+}
+
 static int sc230ai_g_frame_interval(struct v4l2_subdev *sd,
+				    struct v4l2_subdev_state *sd_state,
 				    struct v4l2_subdev_frame_interval *fi)
 {
 	struct sc230ai *sc230ai = to_sc230ai(sd);
@@ -686,6 +729,7 @@ static int sc230ai_g_frame_interval(struct v4l2_subdev *sd,
 }
 
 static int sc230ai_s_frame_interval(struct v4l2_subdev *sd,
+				   struct v4l2_subdev_state *sd_state,
 				   struct v4l2_subdev_frame_interval *fi)
 {
 	struct sc230ai *sc230ai = to_sc230ai(sd);
@@ -693,6 +737,9 @@ static int sc230ai_s_frame_interval(struct v4l2_subdev *sd,
 	int ret = -1;
 	s64 vblank_def;
 	u32 fps_set, current_fps;
+
+	if (!fi->interval.numerator || !fi->interval.denominator)
+		return -EINVAL;
 
 	fps_set = DIV_ROUND_CLOSEST(fi->interval.denominator, fi->interval.numerator);
 	dev_info(dev, "%s set fps = %u\n", __func__, fps_set);
@@ -712,20 +759,60 @@ static int sc230ai_s_frame_interval(struct v4l2_subdev *sd,
 	return 0;
 }
 
+/*
+ * The init table starts with a soft reset (0x0103), so anything set from
+ * user space before STREAMON is lost. Re-apply VTS, exposure and gain, and
+ * flip/test pattern only when non-default so the default readout window
+ * (and Bayer order) stays exactly as the vendor table leaves it.
+ * Called with sc230ai->mutex held.
+ */
+static int sc230ai_apply_ctrls(struct sc230ai *sc230ai)
+{
+	struct i2c_client *client = sc230ai->client;
+	u32 vts = sc230ai->vblank->val + sc230ai->cur_mode->height;
+	u32 exp = sc230ai->exposure->val * 2;
+	int ret;
+
+	ret = sc230ai_write_reg(client, SC230AI_REG_VTS_H,
+				SC230AI_REG_VALUE_08BIT, vts >> 8);
+	ret |= sc230ai_write_reg(client, SC230AI_REG_VTS_L,
+				 SC230AI_REG_VALUE_08BIT, vts & 0xff);
+	sc230ai->cur_vts = vts;
+
+	ret |= sc230ai_write_reg(client, SC230AI_REG_EXPOSURE_H,
+				 SC230AI_REG_VALUE_08BIT, SC230AI_FETCH_EXP_H(exp));
+	ret |= sc230ai_write_reg(client, SC230AI_REG_EXPOSURE_M,
+				 SC230AI_REG_VALUE_08BIT, SC230AI_FETCH_EXP_M(exp));
+	ret |= sc230ai_write_reg(client, SC230AI_REG_EXPOSURE_L,
+				 SC230AI_REG_VALUE_08BIT, SC230AI_FETCH_EXP_L(exp));
+
+	ret |= sc230ai_set_gain_reg(sc230ai, sc230ai->anal_gain->val,
+				    SC230AI_LGAIN);
+	if (ret)
+		return -EIO;
+
+	if (sc230ai->test_pattern->val)
+		ret = sc230ai_enable_test_pattern(sc230ai,
+						  sc230ai->test_pattern->val);
+	if (!ret && sc230ai->hflip->val)
+		ret = sc230ai_set_hflip(sc230ai, 1);
+	if (!ret && sc230ai->vflip->val)
+		ret = sc230ai_set_vflip(sc230ai, 1);
+
+	return ret;
+}
+
 static int __sc230ai_start_stream(struct sc230ai *sc230ai)
 {
-/* FIXME customer may need ctrl_handler  or set sensor time */
-#if 0
-	int ret = 0;
+	int ret;
 
-	/* In case these controls are set before streaming */
-	ret = __v4l2_ctrl_handler_setup(&sc230ai->ctrl_handler);
+	ret = sc230ai_write_array(sc230ai->client, sc230ai->cur_mode->reg_list);
 	if (ret)
 		return ret;
-#endif
 
-	// FIXME
-	(void)sc230ai_write_array(sc230ai->client, sc230ai->cur_mode->reg_list);
+	ret = sc230ai_apply_ctrls(sc230ai);
+	if (ret)
+		return ret;
 
 	dev_info(&sc230ai->client->dev, "start stream\n");
 	return sc230ai_write_reg(sc230ai->client, SC230AI_REG_CTRL_MODE,
@@ -849,7 +936,7 @@ static int __sc230ai_power_on(struct sc230ai *sc230ai)
 
 	usleep_range(4500, 5000);
 
-	if (!IS_ERR(sc230ai->xvclk)) {
+	if (sc230ai->xvclk) {
 		ret = clk_set_rate(sc230ai->xvclk, SC230AI_XVCLK_FREQ);
 		if (ret < 0)
 			dev_warn(dev, "Failed to set xvclk rate (24MHz)\n");
@@ -858,6 +945,8 @@ static int __sc230ai_power_on(struct sc230ai *sc230ai)
 		ret = clk_prepare_enable(sc230ai->xvclk);
 		if (ret < 0) {
 			dev_err(dev, "Failed to enable xvclk\n");
+			regulator_bulk_disable(SC230AI_NUM_SUPPLIES,
+					       sc230ai->supplies);
 			return ret;
 		}
 	}
@@ -915,7 +1004,7 @@ static int sc230ai_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
 	struct sc230ai *sc230ai = to_sc230ai(sd);
 	struct v4l2_mbus_framefmt *try_fmt =
-				v4l2_subdev_get_try_format(sd, fh->state, 0);
+				v4l2_subdev_state_get_format(fh->state, 0);
 	const struct sc230ai_mode *def_mode = &supported_modes[0];
 
 	mutex_lock(&sc230ai->mutex);
@@ -966,11 +1055,11 @@ static const struct v4l2_subdev_core_ops sc230ai_core_ops = {
 
 static const struct v4l2_subdev_video_ops sc230ai_video_ops = {
 	.s_stream = sc230ai_s_stream,
-	.g_frame_interval = sc230ai_g_frame_interval,
-	.s_frame_interval = sc230ai_s_frame_interval,
 };
 
 static const struct v4l2_subdev_pad_ops sc230ai_pad_ops = {
+	.get_frame_interval = sc230ai_g_frame_interval,
+	.set_frame_interval = sc230ai_s_frame_interval,
 	.enum_mbus_code = sc230ai_enum_mbus_code,
 	.enum_frame_size = sc230ai_enum_frame_sizes,
 	.enum_frame_interval = sc230ai_enum_frame_interval,
@@ -990,8 +1079,8 @@ static int sc230ai_set_ctrl(struct v4l2_ctrl *ctrl)
 					       struct sc230ai, ctrl_handler);
 	struct i2c_client *client = sc230ai->client;
 	s64 max;
+	u32 exp_half;
 	int ret = 0;
-	u32 val = 0;
 
 	/* Propagate change of current control to all related controls */
 	switch (ctrl->id) {
@@ -1011,20 +1100,23 @@ static int sc230ai_set_ctrl(struct v4l2_ctrl *ctrl)
 	switch (ctrl->id) {
 	case V4L2_CID_EXPOSURE:
 		dev_dbg(&sc230ai->client->dev, "%s set exposure %d \n", __func__, ctrl->val);
-		ctrl->val = ctrl->val * 2;
-		/* 4 least significant bits of expsoure are fractional part */
+		/*
+		 * Register unit is half a line. Use a local: the vendor code
+		 * doubled ctrl->val in place, corrupting the cached value.
+		 */
+		exp_half = ctrl->val * 2;
 		ret = sc230ai_write_reg(sc230ai->client,
 					SC230AI_REG_EXPOSURE_H,
 					SC230AI_REG_VALUE_08BIT,
-					SC230AI_FETCH_EXP_H(ctrl->val));
+					SC230AI_FETCH_EXP_H(exp_half));
 		ret |= sc230ai_write_reg(sc230ai->client,
 					 SC230AI_REG_EXPOSURE_M,
 					 SC230AI_REG_VALUE_08BIT,
-					 SC230AI_FETCH_EXP_M(ctrl->val));
+					 SC230AI_FETCH_EXP_M(exp_half));
 		ret |= sc230ai_write_reg(sc230ai->client,
 					 SC230AI_REG_EXPOSURE_L,
 					 SC230AI_REG_VALUE_08BIT,
-					 SC230AI_FETCH_EXP_L(ctrl->val));
+					 SC230AI_FETCH_EXP_L(exp_half));
 		break;
 	case V4L2_CID_ANALOGUE_GAIN:
 		dev_dbg(&sc230ai->client->dev, "%s set gain %d \n", __func__, ctrl->val);
@@ -1047,34 +1139,10 @@ static int sc230ai_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = sc230ai_enable_test_pattern(sc230ai, ctrl->val);
 		break;
 	case V4L2_CID_HFLIP:
-		ret = sc230ai_read_reg(sc230ai->client, SC230AI_FLIP_MIRROR_REG,
-				       SC230AI_REG_VALUE_08BIT, &val);
-		ret |= sc230ai_write_reg(sc230ai->client, SC230AI_FLIP_MIRROR_REG,
-					 SC230AI_REG_VALUE_08BIT,
-					 SC230AI_FETCH_MIRROR(val, ctrl->val));
-		if (ctrl->val)
-			ret |= sc230ai_write_reg(sc230ai->client, 0x3211,
-						 SC230AI_REG_VALUE_08BIT,
-						 1);
-		else
-			ret |= sc230ai_write_reg(sc230ai->client, 0x3211,
-						 SC230AI_REG_VALUE_08BIT,
-						 0);
+		ret = sc230ai_set_hflip(sc230ai, ctrl->val);
 		break;
 	case V4L2_CID_VFLIP:
-		ret = sc230ai_read_reg(sc230ai->client, SC230AI_FLIP_MIRROR_REG,
-				       SC230AI_REG_VALUE_08BIT, &val);
-		ret |= sc230ai_write_reg(sc230ai->client, SC230AI_FLIP_MIRROR_REG,
-					 SC230AI_REG_VALUE_08BIT,
-					 SC230AI_FETCH_FLIP(val, ctrl->val));
-		if (ctrl->val)
-			ret |= sc230ai_write_reg(sc230ai->client, 0x3213,
-						 SC230AI_REG_VALUE_08BIT,
-						 7);
-		else
-			ret |= sc230ai_write_reg(sc230ai->client, 0x3213,
-						 SC230AI_REG_VALUE_08BIT,
-						 8);
+		ret = sc230ai_set_vflip(sc230ai, ctrl->val);
 		break;
 	default:
 		dev_warn(&client->dev, "%s Unhandled id:0x%x, val:0x%x\n",
@@ -1112,7 +1180,7 @@ static int sc230ai_initialize_controls(struct sc230ai *sc230ai)
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 	v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE,
-			  0, PIXEL_RATE_WITH_371M_10BIT, 1, PIXEL_RATE_WITH_371M_10BIT);
+			  0, SC230AI_PIXEL_RATE, 1, SC230AI_PIXEL_RATE);
 
 	h_blank = mode->hts_def - mode->width;
 	sc230ai->hblank = v4l2_ctrl_new_std(handler, NULL, V4L2_CID_HBLANK,
@@ -1143,11 +1211,11 @@ static int sc230ai_initialize_controls(struct sc230ai *sc230ai)
 					ARRAY_SIZE(sc230ai_test_pattern_menu) - 1,
 					0, 0, sc230ai_test_pattern_menu);
 
-	v4l2_ctrl_new_std(handler, &sc230ai_ctrl_ops,
-				V4L2_CID_HFLIP, 0, 1, 1, 0);
+	sc230ai->hflip = v4l2_ctrl_new_std(handler, &sc230ai_ctrl_ops,
+					   V4L2_CID_HFLIP, 0, 1, 1, 0);
 
-	v4l2_ctrl_new_std(handler, &sc230ai_ctrl_ops,
-				V4L2_CID_VFLIP, 0, 1, 1, 0);
+	sc230ai->vflip = v4l2_ctrl_new_std(handler, &sc230ai_ctrl_ops,
+					   V4L2_CID_VFLIP, 0, 1, 1, 0);
 
 	if (handler->error) {
 		ret = handler->error;
@@ -1212,8 +1280,30 @@ static int sc230ai_configure_regulators(struct sc230ai *sc230ai)
 				       sc230ai->supplies);
 }
 
-static int sc230ai_probe(struct i2c_client *client,
-			 const struct i2c_device_id *id)
+static int sc230ai_detect(struct sc230ai *sc230ai, struct i2c_client *client)
+{
+	struct device *dev = &client->dev;
+	u16 orig = client->addr;
+	u32 alt;
+	int ret;
+
+	ret = sc230ai_check_sensor_id(sc230ai, client);
+	if (!ret || of_property_read_u32(dev->of_node, OF_ALT_I2C_ADDR, &alt))
+		return ret;
+
+	client->addr = alt;
+	ret = sc230ai_check_sensor_id(sc230ai, client);
+	if (ret) {
+		client->addr = orig;
+		return ret;
+	}
+
+	dev_warn(dev, "sensor answered at alternate address 0x%02x (DT reg 0x%02x)\n",
+		 alt, orig);
+	return 0;
+}
+
+static int sc230ai_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct sc230ai *sc230ai;
@@ -1232,23 +1322,30 @@ static int sc230ai_probe(struct i2c_client *client,
 	sc230ai->client = client;
 	sc230ai->cur_mode = &supported_modes[0];
 
-	sc230ai->xvclk = devm_clk_get(dev, "xclk");
-	if (IS_ERR(sc230ai->xvclk)) {
-		dev_err(dev, "Failed to get xclk\n");
-		//return -EINVAL;
-	}
+	/*
+	 * All of these are optional: the module may run from its own
+	 * oscillator. A NULL clk/gpiod is a valid no-op handle; only a real
+	 * error (e.g. -EPROBE_DEFER from camcc/tlmm) aborts the probe.
+	 */
+	sc230ai->xvclk = devm_clk_get_optional(dev, "xclk");
+	if (IS_ERR(sc230ai->xvclk))
+		return dev_err_probe(dev, PTR_ERR(sc230ai->xvclk),
+				     "Failed to get xclk\n");
 
 	sc230ai->pwen_gpio = devm_gpiod_get_optional(dev, "pwen", GPIOD_OUT_LOW);
 	if (IS_ERR(sc230ai->pwen_gpio))
-		dev_warn(dev, "Failed to get pwen-gpios \n");
+		return dev_err_probe(dev, PTR_ERR(sc230ai->pwen_gpio),
+				     "Failed to get pwen-gpios\n");
 
-	sc230ai->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+	sc230ai->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(sc230ai->reset_gpio))
-		dev_warn(dev, "Failed to get reset-gpios\n");
+		return dev_err_probe(dev, PTR_ERR(sc230ai->reset_gpio),
+				     "Failed to get reset-gpios\n");
 
-	sc230ai->pwdn_gpio = devm_gpiod_get(dev, "pwdn", GPIOD_OUT_LOW);
+	sc230ai->pwdn_gpio = devm_gpiod_get_optional(dev, "pwdn", GPIOD_OUT_LOW);
 	if (IS_ERR(sc230ai->pwdn_gpio))
-		dev_warn(dev, "Failed to get pwdn-gpios\n");
+		return dev_err_probe(dev, PTR_ERR(sc230ai->pwdn_gpio),
+				     "Failed to get pwdn-gpios\n");
 
 	ret = sc230ai_configure_regulators(sc230ai);
 	if (ret) {
@@ -1268,7 +1365,7 @@ static int sc230ai_probe(struct i2c_client *client,
 	if (ret)
 		goto err_free_handler;
 
-	ret = sc230ai_check_sensor_id(sc230ai, client);
+	ret = sc230ai_detect(sc230ai, client);
 	if (ret)
 		goto err_power_off;
 
