@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * RUBIK Pi 3: D-Robotics RDK Stereo Camera Module (CDP2D4410-V3,
+ * 2x SmartSens SC230AI) on the upstream CAMSS/CCI V4L2 stack.
+ *
+ * Replaces the CamX overlay (qcm6490-camera-rubikpi3.dtbo): both stacks
+ * drive the same CSIPHY/CSID/IFE/CCI blocks and cannot coexist.
+ *
+ * Wiring taken from qcm6490-camera-sensor-rubikpi3.dtsi (CamX):
+ *   CAM1: CCI1 bus 0 (gpio73/74), CSIPHY1, MCLK0 gpio64, RST gpio57, VIO gpio18
+ *   CAM2: CCI0 bus 0 (gpio69/70), CSIPHY4, MCLK2 gpio66, RST gpio58, VIO gpio19
+ *
+ * Each SC230AI runs 1 data lane, RAW10 BGGR 1920x1080@30, 810 Mbps/lane.
+ * The module straps one sensor at 0x30 and the other at 0x32; the driver
+ * retries the "d-robotics,alt-i2c-addr" address, so FPC order is free.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,camcc-sc7280.h>
+#include <dt-bindings/gpio/gpio.h>
+
+&{/} {
+	cam1_vio_1p8: regulator-cam1-vio {
+		compatible = "regulator-fixed";
+		regulator-name = "cam1_vio_1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&tlmm 18 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <233>;
+	};
+
+	cam2_vio_1p8: regulator-cam2-vio {
+		compatible = "regulator-fixed";
+		regulator-name = "cam2_vio_1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&tlmm 19 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <233>;
+	};
+};
+
+&tlmm {
+	cam1_mclk0_default: cam1-mclk0-default-state {
+		pins = "gpio64";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam1_rst_default: cam1-rst-default-state {
+		pins = "gpio57";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam2_mclk2_default: cam2-mclk2-default-state {
+		pins = "gpio66";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam2_rst_default: cam2-rst-default-state {
+		pins = "gpio58";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&camss {
+	vdda-phy-supply = <&vreg_l10c_0p88>;
+	vdda-pll-supply = <&vreg_l6b_1p2>;
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* port index == CSIPHY id */
+		port@1 {
+			reg = <1>;
+
+			csiphy1_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0>;
+				remote-endpoint = <&sc230ai_cam1_ep>;
+			};
+		};
+
+		port@4 {
+			reg = <4>;
+
+			csiphy4_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0>;
+				remote-endpoint = <&sc230ai_cam2_ep>;
+			};
+		};
+	};
+};
+
+&cci1 {
+	status = "okay";
+};
+
+&cci1_i2c0 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	/* CAM1 connector */
+	camera@30 {
+		compatible = "smartsens,sc230ai";
+		reg = <0x30>;
+		d-robotics,alt-i2c-addr = <0x32>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam1_mclk0_default &cam1_rst_default>;
+
+		clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		clock-names = "xclk";
+		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		/*
+		 * Vendor driver semantics (kept from x5-kernel): logical 1 releases
+		 * RESETB, so the line is described active-high.
+		 */
+		reset-gpios = <&tlmm 57 GPIO_ACTIVE_HIGH>;
+		dovdd-supply = <&cam1_vio_1p8>;
+
+		port {
+			sc230ai_cam1_ep: endpoint {
+				clock-lanes = <0>;
+				data-lanes = <1>;
+				link-frequencies = /bits/ 64 <405000000>;
+				remote-endpoint = <&csiphy1_ep>;
+			};
+		};
+	};
+};
+
+&cci0 {
+	status = "okay";
+};
+
+&cci0_i2c0 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	/* CAM2 connector */
+	camera@32 {
+		compatible = "smartsens,sc230ai";
+		reg = <0x32>;
+		d-robotics,alt-i2c-addr = <0x30>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam2_mclk2_default &cam2_rst_default>;
+
+		clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		clock-names = "xclk";
+		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&tlmm 58 GPIO_ACTIVE_HIGH>;
+		dovdd-supply = <&cam2_vio_1p8>;
+
+		port {
+			sc230ai_cam2_ep: endpoint {
+				clock-lanes = <0>;
+				data-lanes = <1>;
+				link-frequencies = /bits/ 64 <405000000>;
+				remote-endpoint = <&csiphy4_ep>;
+			};
+		};
+	};
+};

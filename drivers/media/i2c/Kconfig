@@ -657,6 +657,21 @@ config VIDEO_S5K6A3
 	  This is a V4L2 sensor driver for Samsung S5K6A3 raw
 	  camera sensor.
 
+config VIDEO_SC230AI
+	tristate "SmartSens SC230AI sensor support"
+	depends on OF
+	depends on GPIOLIB && VIDEO_DEV && I2C
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_FWNODE
+	help
+	  This is a Video4Linux2 sensor driver for the SmartSens
+	  SC230AI 2MP camera sensor with a MIPI CSI-2 interface, as used
+	  on the D-Robotics RDK Stereo Camera Module.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called sc230ai.
+
 config VIDEO_ST_VGXY61
 	tristate "ST VGXY61 sensor support"
 	depends on OF && GPIOLIB
